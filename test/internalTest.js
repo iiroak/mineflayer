@@ -1433,6 +1433,117 @@ for (const supportedVersion of mineflayer.testedVersions) {
       })
     })
 
+    describe('inventory state id', () => {
+      it('keeps container state ids scoped to their window', function (done) {
+        if (!bot.supportFeature('stateIdUsed')) {
+          this.skip()
+          return
+        }
+
+        server.on('playerJoin', async (client) => {
+          const Item = require('prismarine-item')(supportedVersion)
+          const emptySlot = Item.toNotch(null)
+          client.write('login', bot.test.generateLoginPacket())
+          const emptyInventory = new Array(bot.inventory.slots.length).fill(emptySlot)
+          client.write('window_items', {
+            windowId: 0,
+            stateId: 7,
+            items: emptyInventory,
+            carriedItem: emptySlot
+          })
+          // A later update for a container must not replace window 0's state
+          // id. This is the packet order produced by withdrawing from a chest,
+          // closing it, and then calling bot.equip().
+          client.write('window_items', {
+            windowId: 1,
+            stateId: 12,
+            items: [],
+            carriedItem: emptySlot
+          })
+
+          client.once('window_click', (packet) => {
+            assert.strictEqual(packet.windowId, 0)
+            assert.strictEqual(packet.stateId, 7)
+            done()
+          })
+
+          await sleep(100)
+          await bot.clickWindow(36, 0, 0)
+        })
+      })
+
+      it('equips from inventory with one atomic hotbar swap', function (done) {
+        if (!bot.supportFeature('stateIdUsed')) {
+          this.skip()
+          return
+        }
+
+        server.on('playerJoin', async (client) => {
+          const Item = require('prismarine-item')(supportedVersion)
+          const emptySlot = Item.toNotch(null)
+          const mapItem = new Item(registry.itemsByName.map.id, 3)
+          const inventory = new Array(bot.inventory.slots.length).fill(emptySlot)
+          client.write('login', bot.test.generateLoginPacket())
+          client.write('held_item_slot', { slot: 0 })
+          client.write('window_items', {
+            windowId: 0,
+            stateId: 7,
+            items: inventory,
+            carriedItem: emptySlot
+          })
+
+          client.once('window_click', (packet) => {
+            assert.strictEqual(packet.windowId, 0)
+            assert.strictEqual(packet.stateId, 7)
+            assert.strictEqual(packet.slot, 9)
+            assert.strictEqual(packet.mouseButton, 0)
+            assert.strictEqual(packet.mode, 2)
+            done()
+          })
+
+          await sleep(100)
+          bot.inventory.updateSlot(9, mapItem)
+          await bot.equip(mapItem, 'hand')
+        })
+      })
+
+      it('advances the player inventory state when closing a changed container', function (done) {
+        if (!bot.supportFeature('stateIdUsed')) {
+          this.skip()
+          return
+        }
+
+        server.on('playerJoin', async (client) => {
+          const Item = require('prismarine-item')(supportedVersion)
+          const emptySlot = Item.toNotch(null)
+          const mapItem = new Item(registry.itemsByName.map.id, 3)
+          client.write('login', bot.test.generateLoginPacket())
+          client.write('window_items', {
+            windowId: 0,
+            stateId: 7,
+            items: new Array(bot.inventory.slots.length).fill(emptySlot),
+            carriedItem: emptySlot
+          })
+
+          await sleep(100)
+          const windows = require('prismarine-windows')(supportedVersion)
+          const window = windows.createWindow(1, 'minecraft:generic_9x3', 'Chest')
+          const inventorySlot = window.inventoryStart
+          window.updateSlot(inventorySlot, mapItem)
+          bot.currentWindow = window
+          bot.closeWindow(window)
+
+          client.once('window_click', (packet) => {
+            assert.strictEqual(packet.windowId, 0)
+            assert.strictEqual(packet.stateId, 8)
+            done()
+          })
+
+          await bot.clickWindow(bot.inventory.inventoryStart, 0, 0)
+        })
+      })
+    })
+
     describe('tablist', () => {
       it('handles newlines in header and footer', (done) => {
         const HEADER = 'asd\ndsa'
@@ -1507,6 +1618,58 @@ for (const supportedVersion of mineflayer.testedVersions) {
           bot.entity.yaw = testYaw
           bot.entity.pitch = testPitch
           bot.activateItem()
+        })
+      })
+    })
+
+    describe('block action sequence', () => {
+      // block_dig gained a `sequence` field in 1.19. It shares one monotonic
+      // counter with block_place/use_item, and Grim's BadPacketsH cancels any
+      // START_DIGGING/FINISHED_DIGGING whose id is not exactly lastSequence + 1.
+      // Omitting the field made protodef serialize 0 on every dig, so the
+      // anticheat never coherently confirmed the removal and kept a stale block
+      // in its compensated world (endless Simulation .0625 setbacks on carpets).
+      it('sends a monotonic sequence on dig packets, and 0 on cancel', function (done) {
+        const digFields = registry.protocol?.play?.toServer?.types?.packet_block_dig?.[1]
+        const hasSequence = digFields && digFields.some(f => f.name === 'sequence')
+        if (!hasSequence) {
+          this.skip()
+          return
+        }
+        const seen = []
+        server.on('playerJoin', async (client) => {
+          await client.write('login', bot.test.generateLoginPacket())
+          await client.write('position', {
+            x: 0,
+            y: 66,
+            z: 0,
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            yaw: 0,
+            pitch: 0,
+            flags: bot.registry.version['>=']('1.21.3') ? {} : 0,
+            teleportId: 0
+          })
+
+          client.on('packet', (data, meta) => {
+            if (meta.name !== 'block_dig') return
+            seen.push({ status: data.status, sequence: data.sequence })
+            // status 0 = start, 2 = finish. Both must advance the shared counter.
+            const digs = seen.filter(p => p.status === 0 || p.status === 2)
+            if (digs.length < 2) return
+            assert.strictEqual(digs[0].sequence, 1, 'first dig action should use sequence 1')
+            assert.strictEqual(digs[1].sequence, 2, 'finish must be exactly lastSequence + 1')
+            const cancels = seen.filter(p => p.status === 1)
+            for (const cancel of cancels) {
+              assert.strictEqual(cancel.sequence, 0, 'CANCELLED_DIGGING must carry sequence 0')
+            }
+            done()
+          })
+
+          await sleep(100)
+          const block = bot.blockAt(vec3([0, 65, 0]))
+          bot.dig(block, 'ignore').catch(() => {})
         })
       })
     })
